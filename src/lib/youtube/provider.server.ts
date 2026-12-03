@@ -1,16 +1,20 @@
 import { Innertube, Platform } from "youtubei.js";
 import { fileDownloadPath } from "../media/disposition";
 import { parseYouTubeId, watchUrl } from "./parse";
-import { safeFilename } from "./format";
-import { fetchProxiedStream } from "./stream-proxy.server";
+import { formatAspectRatio, safeFilename } from "./format";
+import { fetchProxiedStream, probeStreamReadable } from "./stream-proxy.server";
 import {
+  hasConfiguredRemoteProvider,
   isRemoteUrl,
   kindFromRemoteUrl,
   openRemoteYouTube,
+  probePublicRemotePresets,
   remoteFallbackPresets,
   remoteKindForPreset,
+  resolveRemoteUrl,
   type RemoteKind,
 } from "./remote.server";
+import { signStreamToken, verifyStreamToken } from "./stream-token.server";
 import type {
   DownloadLinkResult,
   InspectResult,
@@ -21,13 +25,16 @@ import type {
 
 type ClientName =
   | "DEFAULT"
-  | "WEB"
+  | "YTKIDS"
   | "VISIONOS"
+  | "ANDROID_VR"
+  | "IOS"
+  | "TV_SIMPLY"
+  | "TV"
+  | "WEB_EMBEDDED"
   | "ANDROID"
   | "MWEB"
-  | "TV_SIMPLY"
-  | "ANDROID_VR"
-  | "IOS";
+  | "WEB";
 
 type StreamFormat = {
   itag: number;
@@ -37,6 +44,7 @@ type StreamFormat = {
   audio_quality?: string;
   content_length?: number;
   bitrate: number;
+  width?: number;
   height?: number;
   has_audio: boolean;
   has_video: boolean;
@@ -59,17 +67,20 @@ type CacheEntry = {
 
 const cache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 20 * 60 * 1000;
+const FAST_CLIENTS: ClientName[] = ["DEFAULT", "YTKIDS", "VISIONOS"];
 const CLIENTS: ClientName[] = [
   "DEFAULT",
+  "YTKIDS",
   "VISIONOS",
-  "WEB",
-  "ANDROID",
-  "MWEB",
-  "TV_SIMPLY",
   "ANDROID_VR",
   "IOS",
+  "TV_SIMPLY",
+  "TV",
+  "WEB_EMBEDDED",
+  "ANDROID",
+  "MWEB",
+  "WEB",
 ];
-const FAST_CLIENTS: ClientName[] = ["DEFAULT", "VISIONOS"];
 
 let evalInstalled = false;
 let clientPromise: Promise<Innertube> | null = null;
@@ -110,12 +121,43 @@ function installEval() {
   };
 }
 
+function parseYouTubeCookieEnv(): string | undefined {
+  if (typeof process === "undefined") return undefined;
+  const raw = process.env.YOUTUBE_COOKIE?.trim();
+  if (!raw) return undefined;
+  // Support Netscape cookies.txt paste as well as standard `a=1; b=2` header strings.
+  if (raw.includes("\t") || raw.includes("# Netscape HTTP Cookie File")) {
+    const pairs: string[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const cols = trimmed.split("\t");
+      if (cols.length >= 7 && cols[5]) {
+        pairs.push(`${cols[5]}=${cols[6] ?? ""}`);
+      }
+    }
+    return pairs.length > 0 ? pairs.join("; ") : undefined;
+  }
+  return raw;
+}
+
 async function getClient(fresh = false): Promise<Innertube> {
   installEval();
   if (fresh) clientPromise = null;
   if (!clientPromise) {
+    const cookie = parseYouTubeCookieEnv();
+    const visitorData =
+      typeof process !== "undefined" ? process.env.YOUTUBE_VISITOR_DATA?.trim() : undefined;
+    const poToken =
+      typeof process !== "undefined" ? process.env.YOUTUBE_PO_TOKEN?.trim() : undefined;
+
     clientPromise = withTimeout(
-      Innertube.create({ enable_safety_mode: false }),
+      Innertube.create({
+        enable_safety_mode: false,
+        ...(cookie ? { cookie } : {}),
+        ...(visitorData ? { visitor_data: visitorData } : {}),
+        ...(poToken ? { po_token: poToken } : {}),
+      }),
       18_000,
       "Innertube timeout",
     ).catch((err: unknown) => {
@@ -172,7 +214,7 @@ async function resolveUrl(
 
 function looksLikeBotWall(status?: string, reason?: string): boolean {
   const blob = `${status ?? ""} ${reason ?? ""}`.toLowerCase();
-  return /bot|sign in to confirm|login_required|protect our community/.test(blob);
+  return /bot|sign in to confirm|войдите в аккаунт|login_required|protect our community/.test(blob);
 }
 
 function restrictionMessage(status?: string, reason?: string): string | null {
@@ -182,10 +224,10 @@ function restrictionMessage(status?: string, reason?: string): string | null {
     if (/inappropriate|age|возраст|18\+|взрослы/.test(blob)) {
       return "Ролик с ограничением по возрасту. Нажмите «Найти ещё раз» — иногда YouTube всё же отдаёт файл.";
     }
-    return "YouTube временно скрыл файлы (проверка). Нажмите «Найти ещё раз».";
+    return "YouTube ограничил доступ с IP сервера (проверка на бота). Нажмите «Найти ещё раз» или добавьте YOUTUBE_COOKIE / COBALT_API_URL в настройки сервера.";
   }
   if (status === "UNPLAYABLE") {
-    return "Ролик недоступен для скачивания.";
+    return "Ролик недоступен для скачивания на этом клиенте.";
   }
   return "YouTube не отдаёт этот ролик.";
 }
@@ -329,6 +371,8 @@ async function oembedFallback(id: string): Promise<{
   author: string;
   authorUrl: string | null;
   thumbnail: string;
+  width: number | null;
+  height: number | null;
 } | null> {
   try {
     const res = await withTimeout(
@@ -344,16 +388,37 @@ async function oembedFallback(id: string): Promise<{
       author_name?: string;
       author_url?: string;
       thumbnail_url?: string;
+      width?: number;
+      height?: number;
     };
     return {
       title: data.title ?? "Ролик YouTube",
       author: data.author_name ?? "",
       authorUrl: data.author_url ?? null,
       thumbnail: data.thumbnail_url ?? `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+      width: asNumber(data.width),
+      height: asNumber(data.height),
     };
   } catch {
     return null;
   }
+}
+
+function extractVideoDimensions(
+  formats: StreamFormat[],
+): { width: number; height: number } | null {
+  let best: { width: number; height: number; area: number } | null = null;
+  for (const f of formats) {
+    if (!f.has_video) continue;
+    const w = asNumber(f.width);
+    const h = asNumber(f.height);
+    if (!w || !h || w <= 0 || h <= 0) continue;
+    const area = w * h;
+    if (!best || area > best.area) {
+      best = { width: w, height: h, area };
+    }
+  }
+  return best ? { width: best.width, height: best.height } : null;
 }
 
 type ProbeState = {
@@ -417,25 +482,29 @@ async function probeOne(
   }
 }
 
+function hasUsableStreams(formats: StreamFormat[]): boolean {
+  return formats.some((format) => format.has_audio && format.has_video);
+}
+
 async function probeClients(
   yt: Innertube,
   id: string,
   clients: ClientName[],
   state: ProbeState,
 ): Promise<void> {
-  for (const client of clients) {
-    if (state.bestFormats.some((format) => format.has_audio && format.has_video)) {
-      return;
-    }
-    const probed = await probeOne(yt, id, client);
+  const results = await Promise.all(
+    clients.map((client) => probeOne(yt, id, client)),
+  );
+  for (const probed of results) {
     if (!probed) continue;
     const { info, resolved } = probed;
     const status = info.playability_status?.status;
     const reason = info.playability_status?.reason;
-    if (status === "OK") {
+    if (status === "OK" && resolved.length > 0) {
       state.restriction = null;
-    } else if (!state.restriction) {
-      state.restriction = restrictionMessage(status, reason);
+    } else if (!state.restriction || looksLikeBotWall(status, reason)) {
+      const nextMsg = restrictionMessage(status, reason);
+      if (nextMsg) state.restriction = nextMsg;
     }
 
     const basic = info.basic_info;
@@ -472,8 +541,19 @@ function cachePresets(
   formats: Map<string, CachedFormat>,
   presets: VideoPreset[],
   resolved: StreamFormat[],
+  remoteResolvedUrls?: Map<string, string>,
 ) {
   for (const preset of presets) {
+    const directRemoteUrl = remoteResolvedUrls?.get(preset.id);
+    if (directRemoteUrl) {
+      formats.set(preset.id, {
+        url: directRemoteUrl,
+        mime: preset.mime,
+        ext: preset.ext,
+        itag: preset.itag,
+      });
+      continue;
+    }
     const match = resolved.find((f) => f.itag === preset.itag && f.url);
     if (match?.url) {
       formats.set(preset.id, {
@@ -494,6 +574,26 @@ function cachePresets(
   }
 }
 
+function attachTokens(
+  videoId: string,
+  title: string,
+  presets: VideoPreset[],
+  formats: Map<string, CachedFormat>,
+) {
+  for (const preset of presets) {
+    const cached = formats.get(preset.id);
+    if (!cached) continue;
+    preset.token = signStreamToken({
+      id: videoId,
+      presetId: preset.id,
+      url: cached.url,
+      mime: cached.mime,
+      ext: cached.ext,
+      title,
+    });
+  }
+}
+
 export async function inspect(rawUrl: string): Promise<InspectResult> {
   const id = parseYouTubeId(rawUrl);
   if (!id) {
@@ -508,10 +608,7 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
     let yt = await getClient();
     await probeClients(yt, id, FAST_CLIENTS, state);
 
-    if (
-      !state.bestFormats.some((format) => format.has_audio && format.has_video) &&
-      !state.title
-    ) {
+    if (!hasUsableStreams(state.bestFormats)) {
       const extra = CLIENTS.filter((client) => !FAST_CLIENTS.includes(client));
       await probeClients(yt, id, extra, state);
     }
@@ -521,13 +618,19 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
       await probeClients(yt, id, FAST_CLIENTS, state);
     }
 
-    if (!state.title) {
+    const streamDims = extractVideoDimensions(state.bestFormats);
+    let oembedDims: { width: number | null; height: number | null } | null = null;
+
+    if (!state.title || !streamDims) {
       const oem = await oembedFallback(id);
       if (oem) {
-        state.title = oem.title;
-        state.author = oem.author;
-        state.authorUrl = oem.authorUrl;
-        state.thumbs = [{ url: oem.thumbnail, width: 480 }];
+        if (!state.title) {
+          state.title = oem.title;
+          state.author = oem.author;
+          state.authorUrl = oem.authorUrl;
+          state.thumbs = [{ url: oem.thumbnail, width: 480 }];
+        }
+        oembedDims = { width: oem.width, height: oem.height };
       }
     }
 
@@ -542,12 +645,21 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
 
     const thumbnail = pickThumbnail(id, state.thumbs);
     const innertubePresets = state.isLive ? [] : buildPresets(state.bestFormats);
-    const hasMuxed = innertubePresets.some((preset) => preset.kind === "muxed");
-    const basePresets = hasMuxed
-      ? innertubePresets
-      : state.isLive
-        ? []
-        : remoteFallbackPresets();
+
+    let basePresets: VideoPreset[] = innertubePresets;
+    let remoteResolvedUrls: Map<string, string> | undefined;
+
+    if (basePresets.length === 0 && !state.isLive) {
+      if (hasConfiguredRemoteProvider()) {
+        basePresets = remoteFallbackPresets();
+      } else {
+        const publicRemote = await probePublicRemotePresets(id);
+        if (publicRemote && publicRemote.presets.length > 0) {
+          basePresets = publicRemote.presets;
+          remoteResolvedUrls = publicRemote.resolvedUrls;
+        }
+      }
+    }
 
     const presets: VideoPreset[] = [...basePresets];
     if (presets.length > 0 && thumbnail) {
@@ -568,7 +680,7 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
     const downloadable = presets.length > 0;
 
     const formats = new Map<string, CachedFormat>();
-    cachePresets(formats, basePresets, state.bestFormats);
+    cachePresets(formats, basePresets, state.bestFormats, remoteResolvedUrls);
     if (presets.some((p) => p.id === "cover") && thumbnail) {
       formats.set("cover", {
         url: thumbnail,
@@ -578,11 +690,18 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
       });
     }
 
+    attachTokens(id, state.title, presets, formats);
+
     cache.set(id, {
       expires: Date.now() + CACHE_TTL_MS,
       title: state.title,
       formats,
     });
+
+    const aspectRatio =
+      formatAspectRatio(streamDims?.width, streamDims?.height) ??
+      formatAspectRatio(oembedDims?.width, oembedDims?.height) ??
+      (/\/shorts\//i.test(rawUrl) ? "9:16" : null);
 
     const video: VideoInspect = {
       id,
@@ -594,6 +713,9 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
       thumbnail,
       durationSec: state.durationSec,
       views: state.views,
+      width: streamDims?.width ?? null,
+      height: streamDims?.height ?? null,
+      aspectRatio,
       isLive: state.isLive,
       downloadable,
       restriction: downloadable
@@ -601,7 +723,7 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
         : (state.restriction ??
           (state.isLive
             ? "Прямой эфир скачать нельзя — дождитесь записи."
-            : "Не удалось получить файлы этого ролика. Нажмите «Найти ещё раз».")),
+            : "Не удалось получить потоки этого ролика. Нажмите «Найти ещё раз».")),
       presets,
     };
 
@@ -621,26 +743,108 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
 export async function getDownloadLink(
   videoId: string,
   presetId: string,
+  presetToken?: string,
 ): Promise<DownloadLinkResult> {
   if (!parseYouTubeId(videoId)) {
     return { ok: false, error: "Некорректный идентификатор ролика." };
   }
 
-  const loaded = await loadCachedFormat(videoId, presetId);
-  if (!loaded) {
+  let title = "";
+  let format: CachedFormat | null = null;
+
+  const entry = cache.get(videoId);
+  const cached = entry && entry.expires >= Date.now() ? entry.formats.get(presetId) : undefined;
+  if (entry && cached) {
+    title = entry.title;
+    format = cached;
+  } else {
+    const verified = verifyStreamToken(presetToken, videoId, presetId);
+    if (verified) {
+      title = verified.title;
+      format = {
+        url: verified.url,
+        mime: verified.mime,
+        ext: verified.ext,
+        itag: 0,
+      };
+    } else {
+      const loaded = await loadCachedFormat(videoId, presetId);
+      if (loaded) {
+        title = loaded.title;
+        format = loaded.format;
+      }
+    }
+  }
+
+  if (!format) {
     return {
       ok: false,
       error: "Этот вариант больше недоступен. Обновите карточку ролика.",
     };
   }
 
+  let resolvedUrl = format.url;
+  let ext = format.ext;
+  let mime = format.mime;
+
+  if (isRemoteUrl(resolvedUrl)) {
+    const kind = kindFromRemoteUrl(resolvedUrl);
+    const remoteUrl = await resolveRemoteUrl(videoId, kind);
+    if (!remoteUrl) {
+      return {
+        ok: false,
+        error: "Не удалось подготовить файл на внешнем сервере. Попробуйте другой формат или обновите карточку.",
+      };
+    }
+    resolvedUrl = remoteUrl;
+    if (kind === "mp3") {
+      ext = "mp3";
+      mime = "audio/mpeg";
+    }
+  } else if (presetId !== "cover" && resolvedUrl.startsWith("http")) {
+    const readable = await probeStreamReadable(resolvedUrl);
+    if (!readable) {
+      // Cached googlevideo URL may have expired or been throttled — refresh once.
+      cache.delete(videoId);
+      const refreshed = await loadCachedFormat(videoId, presetId);
+      if (refreshed && refreshed.format.url.startsWith("http")) {
+        const refreshedReadable = await probeStreamReadable(refreshed.format.url);
+        if (refreshedReadable) {
+          title = refreshed.title;
+          resolvedUrl = refreshed.format.url;
+          ext = refreshed.format.ext;
+          mime = refreshed.format.mime;
+        } else {
+          return {
+            ok: false,
+            error: "YouTube отклонил поток для этого формата. Обновите карточку или выберите другой вариант.",
+          };
+        }
+      } else {
+        return {
+          ok: false,
+          error: "Поток временно недоступен. Нажмите «Найти ещё раз».",
+        };
+      }
+    }
+  }
+
   const suffix = presetId === "cover" ? "-cover" : "";
-  const filename = `${safeFilename(loaded.title)}${suffix}.${loaded.format.ext}`;
+  const filename = `${safeFilename(title)}${suffix}.${ext}`;
+  const finalToken = signStreamToken({
+    id: videoId,
+    presetId,
+    url: resolvedUrl,
+    mime,
+    ext,
+    title,
+  });
+
   return {
     ok: true,
-    url: fileDownloadPath("youtube", videoId, presetId),
+    url: fileDownloadPath("youtube", videoId, presetId, finalToken),
     filename,
-    mime: loaded.format.mime,
+    mime,
   };
 }
 
@@ -648,17 +852,20 @@ async function openCachedStream(
   videoId: string,
   format: CachedFormat,
   kind: RemoteKind,
+  range?: string | null,
 ): Promise<Response | null> {
   if (format.url.startsWith("http")) {
-    const proxied = await fetchProxiedStream(format.url);
+    const proxied = await fetchProxiedStream(format.url, range);
     if (proxied) return proxied;
   }
-  return openRemoteYouTube(videoId, kind);
+  return openRemoteYouTube(videoId, kind, range);
 }
 
 export async function openYouTubeStream(
   videoId: string,
   presetId: string,
+  token?: string | null,
+  range?: string | null,
 ): Promise<
   | { ok: true; response: Response; filename: string; mime: string }
   | { ok: false; error: string }
@@ -666,6 +873,52 @@ export async function openYouTubeStream(
   if (!parseYouTubeId(videoId)) {
     return { ok: false, error: "Некорректный идентификатор ролика." };
   }
+
+  const verified = verifyStreamToken(token, videoId, presetId);
+  if (verified) {
+    if (presetId === "cover" && verified.url.startsWith("http")) {
+      try {
+        const res = await fetch(verified.url, { redirect: "follow" });
+        if (res.ok && res.body) {
+          return {
+            ok: true,
+            response: res,
+            filename: `${safeFilename(verified.title)}-cover.${verified.ext}`,
+            mime: verified.mime,
+          };
+        }
+      } catch {
+        /* fall through */
+      }
+      return { ok: false, error: "Не удалось получить обложку ролика." };
+    }
+
+    if (verified.url.startsWith("http")) {
+      const response = await fetchProxiedStream(verified.url, range);
+      if (response) {
+        return {
+          ok: true,
+          response,
+          filename: `${safeFilename(verified.title)}.${verified.ext}`,
+          mime: verified.mime,
+        };
+      }
+    } else if (isRemoteUrl(verified.url)) {
+      const kind = kindFromRemoteUrl(verified.url);
+      const response = await openRemoteYouTube(videoId, kind, range);
+      if (response) {
+        const ext = kind === "mp3" ? "mp3" : verified.ext;
+        const mime = kind === "mp3" ? "audio/mpeg" : verified.mime;
+        return {
+          ok: true,
+          response,
+          filename: `${safeFilename(verified.title)}.${ext}`,
+          mime,
+        };
+      }
+    }
+  }
+
   const loaded = await loadCachedFormat(videoId, presetId);
   if (!loaded) {
     return {
@@ -691,8 +944,12 @@ export async function openYouTubeStream(
   }
   const kind: RemoteKind = isRemoteUrl(loaded.format.url)
     ? kindFromRemoteUrl(loaded.format.url)
-    : remoteKindForPreset(presetId, null, loaded.format.ext === "mp3" || loaded.format.ext === "m4a" ? "audio" : "muxed");
-  const response = await openCachedStream(videoId, loaded.format, kind);
+    : remoteKindForPreset(
+        presetId,
+        null,
+        loaded.format.ext === "mp3" || loaded.format.ext === "m4a" ? "audio" : "muxed",
+      );
+  const response = await openCachedStream(videoId, loaded.format, kind, range);
   if (!response) {
     return { ok: false, error: "Не удалось получить файл. Попробуйте ещё раз." };
   }

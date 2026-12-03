@@ -67,6 +67,7 @@ export const UI_TEXT = {
     footerDisclaimer:
       "Скачивайте только ролики, на которые у вас есть права: свои публикации, материалы с открытой лицензией или с разрешения автора. KADR не связан с YouTube, Vimeo, Instagram, X, Threads, TikTok и RuTube и не обходит защиту авторских прав.",
     liveBadge: "эфир",
+    aspectRatioLabel: "Формат кадра",
     copyLink: "Скопировать ссылку на результат",
     copySuccess: "Ссылка скопирована в буфер обмена.",
     copyError: "Не удалось скопировать ссылку.",
@@ -186,6 +187,7 @@ export const UI_TEXT = {
     footerDisclaimer:
       "Only download content you have rights to: your own posts, open-licensed media, or with the author's permission. KADR is not affiliated with YouTube, Vimeo, Instagram, X, Threads, TikTok, or RuTube.",
     liveBadge: "live",
+    aspectRatioLabel: "Aspect ratio",
     copyLink: "Copy result link",
     copySuccess: "Link copied to clipboard.",
     copyError: "Could not copy link.",

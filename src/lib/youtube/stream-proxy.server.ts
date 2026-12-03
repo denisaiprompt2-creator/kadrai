@@ -1,22 +1,17 @@
-const STREAM_PROXIES = [
-  "https://proxy.piped.private.coffee",
-  "https://pipedproxy.kavin.rocks",
-];
+const CHROME_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-const STREAM_HEADERS: Record<string, string> = {
+const CLEAN_HEADERS: Record<string, string> = {
   accept: "*/*",
   "accept-language": "en-US,en;q=0.9",
-  origin: "https://www.youtube.com",
-  referer: "https://www.youtube.com/",
-  "user-agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+  "user-agent": CHROME_UA,
 };
 
-let cachedProxy: string | null = null;
-let cachedProxyAt = 0;
-let proxiesDisabledUntil = 0;
-const PROXY_TTL_MS = 8 * 60 * 1000;
-const PROXY_COOLDOWN_MS = 10 * 60 * 1000;
+const YOUTUBE_ORIGIN_HEADERS: Record<string, string> = {
+  ...CLEAN_HEADERS,
+  origin: "https://www.youtube.com",
+  referer: "https://www.youtube.com/",
+};
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -55,16 +50,12 @@ export function viaStreamProxy(rawUrl: string, proxyOrigin: string): string {
   return proxied.href;
 }
 
-function proxyList(): string[] {
-  const fresh = cachedProxy && Date.now() - cachedProxyAt < PROXY_TTL_MS ? cachedProxy : null;
-  if (!fresh) return STREAM_PROXIES;
-  return [fresh, ...STREAM_PROXIES.filter((item) => item !== fresh)];
-}
-
 function usableBody(res: Response): boolean {
   if (!(res.ok || res.status === 206) || !res.body) return false;
   const type = (res.headers.get("content-type") ?? "").toLowerCase();
-  if (type.includes("text/html") || type.includes("text/plain")) return false;
+  if (type.includes("text/html") || type.includes("text/plain") || type.includes("application/json")) {
+    return false;
+  }
   return true;
 }
 
@@ -92,72 +83,73 @@ async function fetchWithHeaderTimeout(
   }
 }
 
-async function probe(url: string): Promise<boolean> {
-  try {
-    const res = await withTimeout(
-      fetch(url, {
-        headers: { ...STREAM_HEADERS, range: "bytes=0-1023" },
-        redirect: "follow",
-        signal: AbortSignal.timeout(7_000),
-      }),
-      7_000,
-      "probe timeout",
-    );
-    if (!(res.ok || res.status === 206)) return false;
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    return looksLikeMedia(bytes);
-  } catch {
-    return false;
+export async function probeStreamReadable(rawUrl: string): Promise<boolean> {
+  if (!rawUrl.startsWith("http")) return false;
+  for (const baseHeaders of [CLEAN_HEADERS, YOUTUBE_ORIGIN_HEADERS]) {
+    try {
+      const res = await withTimeout(
+        fetch(rawUrl, {
+          headers: { ...baseHeaders, range: "bytes=0-63" },
+          redirect: "follow",
+          signal: AbortSignal.timeout(5_000),
+        }),
+        5_000,
+        "probe timeout",
+      );
+      if (!usableBody(res)) continue;
+      await res.body?.cancel().catch(() => undefined);
+      return true;
+    } catch {
+      /* try next header variant */
+    }
   }
+  return false;
 }
 
 export async function pickProxiedUrl(rawUrl: string): Promise<string | null> {
-  if (!rawUrl.startsWith("http")) return null;
-  for (const origin of proxyList()) {
-    const url = viaStreamProxy(rawUrl, origin);
-    if (await probe(url)) {
-      cachedProxy = origin;
-      cachedProxyAt = Date.now();
-      return url;
+  const customProxy =
+    typeof process !== "undefined" ? process.env.STREAM_PROXY_URL?.trim() : undefined;
+  if (!customProxy || !rawUrl.startsWith("http")) return null;
+  const url = viaStreamProxy(rawUrl, customProxy);
+  return (await probeStreamReadable(url)) ? url : null;
+}
+
+async function fetchDirectStream(rawUrl: string, range?: string | null): Promise<Response | null> {
+  const candidates: Record<string, string>[] = [
+    range ? { ...CLEAN_HEADERS, range } : CLEAN_HEADERS,
+    range ? { ...YOUTUBE_ORIGIN_HEADERS, range } : YOUTUBE_ORIGIN_HEADERS,
+  ];
+  for (const headers of candidates) {
+    try {
+      const res = await fetchWithHeaderTimeout(rawUrl, headers, 10_000);
+      if (usableBody(res)) return res;
+      await res.body?.cancel().catch(() => undefined);
+    } catch {
+      /* try next header set */
     }
   }
-  cachedProxy = null;
   return null;
 }
 
-async function fetchDirectStream(rawUrl: string): Promise<Response | null> {
-  try {
-    const res = await fetchWithHeaderTimeout(rawUrl, STREAM_HEADERS, 5_000);
-    if (!usableBody(res)) return null;
-    return res;
-  } catch {
-    return null;
-  }
-}
-
-export async function fetchProxiedStream(rawUrl: string): Promise<Response | null> {
+export async function fetchProxiedStream(
+  rawUrl: string,
+  range?: string | null,
+): Promise<Response | null> {
   if (!rawUrl.startsWith("http")) return null;
-  if (Date.now() >= proxiesDisabledUntil) {
-    const ordered = proxyList();
-    let anyOk = false;
-    for (const origin of ordered) {
-      const url = viaStreamProxy(rawUrl, origin);
-      try {
-        const res = await fetchWithHeaderTimeout(url, STREAM_HEADERS, 4_000);
-        if (!usableBody(res)) continue;
-        cachedProxy = origin;
-        cachedProxyAt = Date.now();
-        anyOk = true;
-        return res;
-      } catch {
-        /* next proxy */
-      }
-    }
-    if (!anyOk) {
-      cachedProxy = null;
-      proxiesDisabledUntil = Date.now() + PROXY_COOLDOWN_MS;
+
+  const customProxy =
+    typeof process !== "undefined" ? process.env.STREAM_PROXY_URL?.trim() : undefined;
+  if (customProxy) {
+    try {
+      const url = viaStreamProxy(rawUrl, customProxy);
+      const headers = range ? { ...YOUTUBE_ORIGIN_HEADERS, range } : YOUTUBE_ORIGIN_HEADERS;
+      const res = await fetchWithHeaderTimeout(url, headers, 8_000);
+      if (usableBody(res)) return res;
+      await res.body?.cancel().catch(() => undefined);
+    } catch {
+      /* fall back to direct stream */
     }
   }
-  return fetchDirectStream(rawUrl);
-}
 
+  return fetchDirectStream(rawUrl, range);
+}

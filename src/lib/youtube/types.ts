@@ -21,6 +21,7 @@ export type VideoPreset = {
   qualityLabel: string | null;
   sizeBytes: number | null;
   note: string;
+  token?: string;
 };
 
 export type VideoInspect = {
@@ -33,6 +34,9 @@ export type VideoInspect = {
   thumbnail: string;
   durationSec: number | null;
   views: number | null;
+  width?: number | null;
+  height?: number | null;
+  aspectRatio?: string | null;
   isLive: boolean;
   downloadable: boolean;
   restriction: string | null;

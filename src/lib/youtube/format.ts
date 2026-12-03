@@ -49,3 +49,73 @@ export function safeFilename(title: string): string {
     .slice(0, 80);
   return cleaned || "kadr";
 }
+
+const STANDARD_ASPECT_RATIOS: ReadonlyArray<{ label: string; value: number }> = [
+  { label: "16:9", value: 16 / 9 },
+  { label: "9:16", value: 9 / 16 },
+  { label: "4:3", value: 4 / 3 },
+  { label: "3:4", value: 3 / 4 },
+  { label: "1:1", value: 1 },
+  { label: "4:5", value: 4 / 5 },
+  { label: "5:4", value: 5 / 4 },
+  { label: "3:2", value: 3 / 2 },
+  { label: "2:3", value: 2 / 3 },
+  { label: "16:10", value: 16 / 10 },
+  { label: "10:16", value: 10 / 16 },
+  { label: "21:9", value: 21 / 9 },
+  { label: "9:21", value: 9 / 21 },
+  { label: "2:1", value: 2 },
+  { label: "1:2", value: 0.5 },
+];
+
+function gcd(a: number, b: number): number {
+  let x = Math.abs(Math.round(a));
+  let y = Math.abs(Math.round(b));
+  while (y !== 0) {
+    const t = y;
+    y = x % y;
+    x = t;
+  }
+  return x || 1;
+}
+
+export function formatAspectRatio(
+  width?: number | null,
+  height?: number | null,
+): string | null {
+  if (
+    width == null ||
+    height == null ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return null;
+  }
+
+  const ratio = width / height;
+  let bestMatch: { label: string; diff: number } | null = null;
+  for (const std of STANDARD_ASPECT_RATIOS) {
+    const diff = Math.abs(ratio - std.value) / std.value;
+    if (diff <= 0.03 && (!bestMatch || diff < bestMatch.diff)) {
+      bestMatch = { label: std.label, diff };
+    }
+  }
+  if (bestMatch) return bestMatch.label;
+
+  const w = Math.round(width);
+  const h = Math.round(height);
+  const divisor = gcd(w, h);
+  const rw = w / divisor;
+  const rh = h / divisor;
+  if (rw <= 25 && rh <= 25) {
+    return `${rw}:${rh}`;
+  }
+
+  if (ratio >= 1) {
+    return `${Number(ratio.toFixed(1))}:1`;
+  }
+  return `1:${Number((1 / ratio).toFixed(1))}`;
+}
+

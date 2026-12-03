@@ -1,4 +1,4 @@
-import { safeFilename } from "../youtube/format";
+import { formatAspectRatio, safeFilename } from "../youtube/format";
 import { fileDownloadPath } from "../media/disposition";
 import type {
   DownloadLinkResult,
@@ -775,6 +775,9 @@ function buildPresets(media: NormalizedMedia): { presets: VideoPreset[]; formats
 
 function toInspect(media: NormalizedMedia, ref?: InstagramRef): VideoInspect {
   const { presets, formats } = buildPresets(media);
+  const sized = media.items.find((item) => item.width && item.height);
+  const width = sized?.width ?? null;
+  const height = sized?.height ?? null;
   cache.set(media.shortcode, {
     expires: Date.now() + CACHE_TTL_MS,
     title: media.title,
@@ -795,6 +798,9 @@ function toInspect(media: NormalizedMedia, ref?: InstagramRef): VideoInspect {
     thumbnail: media.thumbnail,
     durationSec: media.durationSec,
     views: media.views,
+    width,
+    height,
+    aspectRatio: formatAspectRatio(width, height),
     isLive: false,
     downloadable: presets.length > 0,
     restriction: presets.length > 0 ? null : "Instagram не отдал файлы этой публикации.",

@@ -17,7 +17,7 @@ import {
   inlineThumbnail,
   walkRecords,
 } from "../media/http.server";
-import { safeFilename } from "../youtube/format";
+import { formatAspectRatio, safeFilename } from "../youtube/format";
 import type { DownloadLinkResult, InspectResult, OpenStreamResult, VideoInspect } from "../youtube/types";
 import { canonicalThreadsUrl, parseThreads } from "./parse";
 
@@ -278,6 +278,9 @@ async function resolveShare(url: string): Promise<string> {
 
 function toInspect(media: Normalized): VideoInspect {
   const { presets, formats } = buildDirectPresets("th", media.items);
+  const sized = media.items.find((item) => item.width && item.height);
+  const width = sized?.width ?? null;
+  const height = sized?.height ?? null;
   cache.set(media.id, media.title, formats);
   return {
     id: media.id,
@@ -289,6 +292,9 @@ function toInspect(media: Normalized): VideoInspect {
     thumbnail: media.thumbnail,
     durationSec: media.durationSec,
     views: media.views,
+    width,
+    height,
+    aspectRatio: formatAspectRatio(width, height),
     isLive: false,
     downloadable: presets.length > 0,
     restriction: presets.length > 0 ? null : "В этом посте нет видео или фото.",

@@ -7,7 +7,7 @@ import {
   type DirectItem,
 } from "../media/direct.server";
 import { BROWSER_UA, asNumber, asRecord, asString } from "../media/http.server";
-import { safeFilename } from "../youtube/format";
+import { formatAspectRatio, safeFilename } from "../youtube/format";
 import type { DownloadLinkResult, InspectResult, OpenStreamResult, VideoInspect } from "../youtube/types";
 import { canonicalXUrl, parseX } from "./parse";
 
@@ -62,12 +62,19 @@ function variantsFrom(node: Record<string, unknown>): DirectItem[] {
     if (!url) continue;
     if (type.includes("mpegurl") || url.includes(".m3u8")) continue;
     if (type && !type.includes("mp4") && !url.includes(".mp4")) continue;
-    const heightMatch = url.match(/\/(\d{3,4})x\d{3,4}\//)?.[1];
-    const parsedHeight = heightMatch ? Number(heightMatch) : null;
+    const sizeMatch = url.match(/\/(\d{2,4})x(\d{2,4})\//);
+    const parsedWidth = sizeMatch?.[1] ? Number(sizeMatch[1]) : null;
+    const parsedHeight = sizeMatch?.[2] ? Number(sizeMatch[2]) : null;
+    const width =
+      asNumber(rec?.width) ??
+      (parsedWidth !== null && Number.isFinite(parsedWidth) ? parsedWidth : null) ??
+      asNumber(node.width) ??
+      asNumber(asRecord(node.size)?.width);
     const height =
       asNumber(rec?.height) ??
-      (parsedHeight !== null && Number.isFinite(parsedHeight) ? parsedHeight : null);
-    const width = asNumber(rec?.width);
+      (parsedHeight !== null && Number.isFinite(parsedHeight) ? parsedHeight : null) ??
+      asNumber(node.height) ??
+      asNumber(asRecord(node.size)?.height);
     const key = `${height ?? url}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -295,6 +302,9 @@ function toInspect(media: Normalized): VideoInspect {
   const videoUrls = new Set(media.items.map((item) => item.videoUrl).filter(Boolean));
   const numbered = photoCount > 1 || videoUrls.size > 1;
   const { presets, formats } = buildDirectPresets("x", media.items, undefined, numbered);
+  const sized = media.items.find((item) => item.width && item.height);
+  const width = sized?.width ?? null;
+  const height = sized?.height ?? null;
   cache.set(media.id, media.title, formats);
   return {
     id: media.id,
@@ -306,6 +316,9 @@ function toInspect(media: Normalized): VideoInspect {
     thumbnail: media.thumbnail,
     durationSec: media.durationSec,
     views: media.views,
+    width,
+    height,
+    aspectRatio: formatAspectRatio(width, height),
     isLive: false,
     downloadable: presets.length > 0,
     restriction: presets.length > 0 ? null : "В этом посте нет видео или фото.",

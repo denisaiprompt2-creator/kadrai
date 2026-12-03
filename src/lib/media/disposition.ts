@@ -9,11 +9,17 @@ export function contentDisposition(filename: string): string {
   return `attachment; filename="${ascii || "kadr"}"; filename*=UTF-8''${encoded}`;
 }
 
-export function fileDownloadPath(source: MediaSource, id: string, presetId: string): string {
+export function fileDownloadPath(
+  source: MediaSource,
+  id: string,
+  presetId: string,
+  token?: string,
+): string {
   const query = new URLSearchParams({
     source,
     id,
     preset: presetId,
   });
+  if (token) query.set("t", token);
   return `/api/file?${query.toString()}`;
 }

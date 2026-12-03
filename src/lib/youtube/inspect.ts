@@ -62,6 +62,7 @@ export const requestDownloadLink = createServerFn({ method: "POST" })
       source: SOURCE_ENUM.optional(),
       videoId: z.string().min(3),
       presetId: z.string().min(1),
+      token: z.string().optional(),
     }),
   )
   .handler(async ({ data }): Promise<DownloadLinkResult> => {
@@ -93,7 +94,7 @@ export const requestDownloadLink = createServerFn({ method: "POST" })
       }
       default: {
         const { getDownloadLink } = await import("./provider.server");
-        return getDownloadLink(data.videoId, data.presetId);
+        return getDownloadLink(data.videoId, data.presetId, data.token);
       }
     }
   });

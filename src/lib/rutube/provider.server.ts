@@ -2,7 +2,7 @@ import { fileDownloadPath } from "../media/disposition";
 import { concatHlsResponse, parseMasterPlaylist } from "../media/hls.server";
 import { createFormatCache, type DirectFormat } from "../media/direct.server";
 import { BROWSER_UA, asNumber, asRecord, asString, fetchText } from "../media/http.server";
-import { safeFilename } from "../youtube/format";
+import { formatAspectRatio, safeFilename } from "../youtube/format";
 import type {
   DownloadLinkResult,
   InspectResult,
@@ -49,6 +49,8 @@ function toInspect(
   isLive: boolean,
   presets: VideoPreset[],
   formats: Map<string, DirectFormat>,
+  width: number | null = null,
+  height: number | null = null,
 ): VideoInspect {
   cache.set(id, title, formats);
   return {
@@ -61,6 +63,9 @@ function toInspect(
     thumbnail,
     durationSec,
     views,
+    width,
+    height,
+    aspectRatio: formatAspectRatio(width, height),
     isLive,
     downloadable: !isLive && presets.length > 0,
     restriction: isLive
@@ -169,6 +174,10 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
       });
     }
 
+    const sizedVariant = variants.find((v) => v.width > 0 && v.height > 0);
+    const width = sizedVariant?.width ?? asNumber(video.width) ?? null;
+    const height = sizedVariant?.height ?? asNumber(video.height) ?? null;
+
     return {
       ok: true,
       video: toInspect(
@@ -182,6 +191,8 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
         false,
         presets,
         formats,
+        width,
+        height,
       ),
     };
   } catch {

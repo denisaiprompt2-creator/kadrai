@@ -13,6 +13,7 @@ import {
   Image as ImageIcon,
   LoaderCircle,
   Music,
+  Ratio,
   Share2,
   Volume2,
   VolumeX,
@@ -44,7 +45,12 @@ import {
   syncHistory,
 } from "@/lib/history-store";
 import { canonicalUrl, detectMedia, openOnLabel, sourceLabel } from "@/lib/media/source";
-import { formatBytes, formatDuration, formatViews } from "@/lib/youtube/format";
+import {
+  formatAspectRatio,
+  formatBytes,
+  formatDuration,
+  formatViews,
+} from "@/lib/youtube/format";
 import { inspectVideo, requestDownloadLink } from "@/lib/youtube/inspect";
 import { thumbnailUrl } from "@/lib/youtube/parse";
 import {
@@ -348,6 +354,7 @@ export function HomePage() {
         source: targetVideo.source,
         videoId: targetVideo.id,
         presetId: preset.id,
+        token: preset.token,
       },
     });
     if (!result.ok) {
@@ -767,6 +774,19 @@ function ResultCard({
       ? `@${video.author.replace(/^@/, "")}`
       : video.author;
   const [copied, setCopied] = useState(false);
+  const [thumbFallback, setThumbFallback] = useState<{
+    key: string;
+    ratio: string;
+  } | null>(null);
+  const videoKey = `${video.source}:${video.id}`;
+  const serverAspectRatio =
+    video.aspectRatio ?? formatAspectRatio(video.width, video.height);
+  const aspectRatio =
+    serverAspectRatio ??
+    (thumbFallback?.key === videoKey ? thumbFallback.ratio : null);
+  const hasExactResolution = Boolean(
+    video.width && video.height && video.width >= 100 && video.height >= 100,
+  );
 
   async function copyResultUrl() {
     try {
@@ -822,6 +842,17 @@ function ResultCard({
               alt=""
               referrerPolicy="no-referrer"
               className="aspect-video h-full w-full object-cover sm:aspect-auto"
+              onLoad={(event) => {
+                if (serverAspectRatio || video.source === "youtube") return;
+                const img = event.currentTarget;
+                const ratio = formatAspectRatio(
+                  img.naturalWidth,
+                  img.naturalHeight,
+                );
+                if (ratio) {
+                  setThumbFallback({ key: videoKey, ratio });
+                }
+              }}
               onError={(event) => {
                 const img = event.currentTarget;
                 if (video.source !== "youtube") {
@@ -844,6 +875,20 @@ function ResultCard({
                 {sourceLabel(video.source)}
               </Badge>
               <Badge variant="outline">{video.id}</Badge>
+              {aspectRatio ? (
+                <Badge
+                  variant="outline"
+                  className="tabular-nums"
+                  title={
+                    hasExactResolution
+                      ? `${t.aspectRatioLabel}: ${aspectRatio} (${video.width}×${video.height})`
+                      : `${t.aspectRatioLabel}: ${aspectRatio}`
+                  }
+                >
+                  <Ratio className="mr-1 size-3" />
+                  {aspectRatio}
+                </Badge>
+              ) : null}
               {video.isLive ? <Badge>{t.liveBadge}</Badge> : null}
             </div>
             <h2 className="mt-3 font-display text-xl leading-snug font-semibold tracking-display text-foreground">

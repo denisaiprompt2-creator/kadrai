@@ -2,12 +2,11 @@ import { fileDownloadPath } from "../media/disposition";
 import { createFormatCache, openDirectUrl, type DirectFormat } from "../media/direct.server";
 import { concatHlsResponse, parseMasterPlaylist } from "../media/hls.server";
 import { BROWSER_UA, asNumber, asRecord, asString, fetchText } from "../media/http.server";
-import { safeFilename } from "../youtube/format";
+import { formatAspectRatio, safeFilename } from "../youtube/format";
 import type {
   DownloadLinkResult,
   InspectResult,
   OpenStreamResult,
-  VideoInspect,
   VideoPreset,
 } from "../youtube/types";
 import { canonicalVimeoUrl, parseVimeo, splitVimeoCompositeId } from "./parse";
@@ -205,6 +204,8 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
     const thumbnail = pickThumbnail(videoRec, oembed);
     const liveEvent = asRecord(videoRec?.live_event);
     const isLive = Boolean(liveEvent && liveEvent.status === "streaming");
+    let videoWidth = asNumber(videoRec?.width) ?? asNumber(oembed?.width) ?? null;
+    let videoHeight = asNumber(videoRec?.height) ?? asNumber(oembed?.height) ?? null;
 
     const files = asRecord(asRecord(config?.request)?.files);
     const formats = new Map<string, DirectFormat>();
@@ -221,7 +222,12 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
       const seenHeights = new Set<string>();
       sorted.forEach((prog, idx) => {
         const url = asString(prog.url)!;
+        const width = asNumber(prog.width);
         const height = asNumber(prog.height);
+        if ((!videoWidth || !videoHeight) && width && height) {
+          videoWidth = width;
+          videoHeight = height;
+        }
         const fps = asNumber(prog.fps);
         const quality =
           asString(prog.quality) ?? (height ? `${height}p` : `MP4 #${idx + 1}`);
@@ -271,6 +277,13 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
         );
         if (res.ok && masterText.includes("#EXTM3U")) {
           const variants = parseMasterPlaylist(masterText, masterHlsUrl);
+          if (!videoWidth || !videoHeight) {
+            const sized = variants.find((v) => v.width > 0 && v.height > 0);
+            if (sized) {
+              videoWidth = sized.width;
+              videoHeight = sized.height;
+            }
+          }
           // Add HLS video streams if progressive wasn't available
           if (presets.length === 0) {
             variants.slice(0, 5).forEach((variant, index) => {
@@ -382,6 +395,9 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
         thumbnail,
         durationSec,
         views: null,
+        width: videoWidth,
+        height: videoHeight,
+        aspectRatio: formatAspectRatio(videoWidth, videoHeight),
         isLive,
         downloadable: !isLive && presets.length > 0,
         restriction: isLive
