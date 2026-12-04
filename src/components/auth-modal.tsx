@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
 
 const LAST_PROVIDER_KEY = "kadr.last-auth-provider";
 
-type ProviderId = "grok-google" | "grok-x" | "grok-yandex";
+type ProviderId = "grok-google" | "grok-x" | "yandex";
 
 function GoogleIcon() {
   return (
@@ -82,6 +82,23 @@ function translateAuthError(lang: Language, message?: string | null): string {
     return lang === "en"
       ? "Pop-up was blocked. Allow pop-ups or continue with email."
       : "Браузер заблокировал всплывающее окно. Разрешите поп-апы или войдите через почту.";
+  }
+  if (
+    lower.includes("provider_config_not_found") ||
+    lower.includes("provider not found") ||
+    lower.includes("invalid provider") ||
+    lower.includes("oauth_init_failed_404") ||
+    lower.includes("oauth_init_failed_400") ||
+    lower.includes("unsupported")
+  ) {
+    return lang === "en"
+      ? "This provider isn't configured on the server yet (add its OAuth keys in environment variables). You can sign in with email or Google."
+      : "Этот способ входа ещё не настроен на сервере (нужны OAuth-ключи в переменных окружения). Сейчас можно войти через почту или Google.";
+  }
+  if (lower.includes("invalid origin")) {
+    return lang === "en"
+      ? "Origin mismatch on server. Check BETTER_AUTH_URL in environment variables."
+      : "Домен сайта не совпадает с настройками авторизации (проверьте BETTER_AUTH_URL на сервере).";
   }
   if (lower.includes("cancelled") || lower.includes("failed")) {
     return lang === "en"
@@ -292,11 +309,11 @@ export function AuthCardContent({
             <button
               type="button"
               disabled={busy}
-              onClick={() => void handleOAuth("grok-yandex")}
+              onClick={() => void handleOAuth("yandex")}
               className="relative flex h-12 w-full items-center justify-center rounded-xl border border-border bg-surface-2 px-4 text-sm font-medium text-foreground transition-colors hover:bg-surface-3 disabled:opacity-50"
             >
               <span className="absolute left-4 flex items-center">
-                {busyProvider === "grok-yandex" ? (
+                {busyProvider === "yandex" ? (
                   <LoaderCircle className="size-5 animate-spin" />
                 ) : (
                   <YandexIcon />

@@ -38,7 +38,7 @@ import { Pool } from "pg";
 import { ensureDbReady, getPglite } from "../db";
 import { emailAndPasswordEnabled } from "./email-password";
 import { GATE_PROVIDER_ID, gateIdentitySessions } from "./gate-session.server";
-import { GROK_PROVIDERS } from "./providers";
+import { GROK_PROVIDERS, YANDEX_PROVIDER_ID } from "./providers";
 import { pgliteDialect } from "./pglite-dialect";
 import {
   GROK_ISSUER_DEFAULT,
@@ -91,11 +91,37 @@ export const authConfigured =
 // it derives the origin per-request from the (proxied) host, validated against the
 // preview allowlist, which makes the OAuth `redirect_uri` the concrete preview URL
 // the broker's preview client accepts.
+function normalizeEnvOrigin(raw: string | undefined): { origin: string; host: string } | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return null;
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    return { origin: parsed.origin, host: parsed.host };
+  } catch {
+    return null;
+  }
+}
+
 const explicitBaseURL = env("BETTER_AUTH_URL");
+const runtimeEnvOrigins = [
+  explicitBaseURL,
+  env("APP_URL"),
+  env("VERCEL_PROJECT_PRODUCTION_URL"),
+  env("VERCEL_BRANCH_URL"),
+  env("VERCEL_URL"),
+]
+  .map(normalizeEnvOrigin)
+  .filter((entry): entry is { origin: string; host: string } => Boolean(entry));
+
+const extraAllowedHosts = [...new Set(runtimeEnvOrigins.map((e) => e.host))];
+const extraTrustedOrigins = [...new Set(runtimeEnvOrigins.map((e) => e.origin))];
+
 // Explicit `string[]` (not a readonly tuple) — Better Auth's DynamicBaseURLConfig
 // requires a mutable `allowedHosts: string[]`.
 const previewAllowedHosts: string[] = [...PREVIEW_ALLOWED_HOSTS];
-// Local `npm run dev` (port 8080 contract). Browsers may send Origin as any of
+// Local `npm run dev` (port 3000 / 8080). Browsers may send Origin as any of
 // these for the same server — trusting only `localhost` rejects `127.0.0.1` and
 // breaks email/password with "Invalid origin".
 const LOCAL_DEV_ORIGINS: string[] = [
@@ -107,26 +133,31 @@ const LOCAL_DEV_ORIGINS: string[] = [
   "http://[::1]:8080",
 ];
 const baseURL = explicitBaseURL ?? {
-  // Include loopback hosts so dynamic baseURL resolves for local email/password
-  // (not only the preview wildcard).
-  allowedHosts: [...previewAllowedHosts, "localhost", "127.0.0.1", "[::1]"],
+  // Include Vercel, APP_URL, preview wildcards, and loopback hosts so dynamic
+  // baseURL resolves the exact public origin for callbacks and email auth.
+  allowedHosts: [
+    ...previewAllowedHosts,
+    ...extraAllowedHosts,
+    "localhost",
+    "127.0.0.1",
+    "[::1]",
+  ],
   // `auto` → trust both http:// and https:// expansions of allowedHosts
-  // (preview is https; local dev is http).
+  // (preview / Vercel is https; local dev is http).
   protocol: "auto" as const,
-  fallback: "http://localhost:3000",
+  fallback: extraTrustedOrigins[0] ?? "http://localhost:3000",
 };
 
 // Origins Better Auth accepts on credentialed POSTs (sign-up/sign-in, etc.).
 // Missing entries here surface as FORBIDDEN "Invalid origin".
-const trustedOrigins: string[] = explicitBaseURL
-  ? [explicitBaseURL, ...LOCAL_DEV_ORIGINS]
-  : [
-      // Host wildcards (matched against Origin's host)
-      ...previewAllowedHosts,
-      // Full-origin wildcards (matched against Origin)
-      ...previewAllowedHosts.flatMap((host) => [`https://${host}`, `http://${host}`]),
-      ...LOCAL_DEV_ORIGINS,
-    ];
+const trustedOrigins: string[] = [
+  ...new Set([
+    ...extraTrustedOrigins,
+    ...previewAllowedHosts,
+    ...previewAllowedHosts.flatMap((host) => [`https://${host}`, `http://${host}`]),
+    ...LOCAL_DEV_ORIGINS,
+  ]),
+];
 
 const databaseUrl = env("DATABASE_URL");
 
@@ -151,29 +182,133 @@ const database = databaseUrl
 /** Session token cookie name — also read by the live-preview popup completion page. */
 export const SESSION_TOKEN_COOKIE = "__Host-grok-auth.session_token";
 
-// Built separately so the `betterAuth({...})` call stays easy to edit without
-// breaking brackets (models often trip on the conditional plugin spread).
-const grokOAuthPlugin = authConfigured
-  ? genericOAuth({
-      config: GROK_PROVIDERS.map(({ providerId, idp }) => ({
+const googleClientId = env("GOOGLE_CLIENT_ID");
+const googleClientSecret = env("GOOGLE_CLIENT_SECRET");
+const twitterClientId = env("TWITTER_CLIENT_ID") ?? env("X_CLIENT_ID");
+const twitterClientSecret = env("TWITTER_CLIENT_SECRET") ?? env("X_CLIENT_SECRET");
+const yandexClientId = env("YANDEX_CLIENT_ID");
+const yandexClientSecret = env("YANDEX_CLIENT_SECRET");
+
+const oauthConfigs: Parameters<typeof genericOAuth>[0]["config"] = [];
+
+if (authConfigured) {
+  for (const { providerId, idp } of GROK_PROVIDERS) {
+    if (providerId === "grok-google" && googleClientId && googleClientSecret) {
+      oauthConfigs.push({
         providerId,
-        clientId: grokClientId as string,
-        clientSecret: grokClientSecret as string,
-        // Prefer static endpoints over `discoveryUrl` so initiating (and
-        // completing) OAuth does not wait on a broker discovery fetch.
-        authorizationUrl: grokAuthorizationUrl,
-        tokenUrl: grokTokenUrl,
-        userInfoUrl: grokUserInfoUrl,
+        clientId: googleClientId,
+        clientSecret: googleClientSecret,
+        authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+        tokenUrl: "https://oauth2.googleapis.com/token",
+        userInfoUrl: "https://openidconnect.googleapis.com/v1/userinfo",
         scopes: ["openid", "profile", "email"],
-        // `prompt: "login"` forces the broker to re-authenticate against the
-        // upstream on every sign-in instead of silently reusing an existing
-        // broker session. Combined with the broker sending Google
-        // `prompt=select_account`, the user always gets the account chooser
-        // and can pick (or switch) which account to sign in with.
-        authorizationUrlParams: { idp, prompt: "login" },
-      })),
-    })
-  : null;
+        pkce: true,
+        authorizationUrlParams: { prompt: "select_account" },
+      });
+      continue;
+    }
+
+    if (providerId === "grok-x" && twitterClientId && twitterClientSecret) {
+      oauthConfigs.push({
+        providerId,
+        clientId: twitterClientId,
+        clientSecret: twitterClientSecret,
+        authorizationUrl: "https://x.com/i/oauth2/authorize",
+        tokenUrl: "https://api.x.com/2/oauth2/token",
+        scopes: ["tweet.read", "users.read"],
+        pkce: true,
+        getUserInfo: async (tokens) => {
+          if (!tokens.accessToken) return null;
+          const res = await fetch(
+            "https://api.x.com/2/users/me?user.fields=profile_image_url,name,username",
+            {
+              headers: { Authorization: `Bearer ${tokens.accessToken}` },
+            },
+          );
+          if (!res.ok) return null;
+          const json = (await res.json()) as {
+            data?: {
+              id?: string;
+              name?: string;
+              username?: string;
+              profile_image_url?: string;
+            };
+          };
+          const user = json.data;
+          if (!user?.id) return null;
+          const handle = user.username || user.id;
+          return {
+            id: user.id,
+            name: user.name || handle,
+            email: `${handle}@users.x.local`,
+            emailVerified: false,
+            image: user.profile_image_url,
+          };
+        },
+      });
+      continue;
+    }
+
+    oauthConfigs.push({
+      providerId,
+      clientId: grokClientId as string,
+      clientSecret: grokClientSecret as string,
+      authorizationUrl: grokAuthorizationUrl,
+      tokenUrl: grokTokenUrl,
+      userInfoUrl: grokUserInfoUrl,
+      scopes: ["openid", "profile", "email"],
+      authorizationUrlParams: { idp, prompt: "login" },
+    });
+  }
+}
+
+if (!authDisabled && yandexClientId && yandexClientSecret) {
+  oauthConfigs.push({
+    providerId: YANDEX_PROVIDER_ID,
+    clientId: yandexClientId,
+    clientSecret: yandexClientSecret,
+    authorizationUrl: "https://oauth.yandex.ru/authorize",
+    tokenUrl: "https://oauth.yandex.ru/token",
+    scopes: ["login:email", "login:info"],
+    getUserInfo: async (tokens) => {
+      if (!tokens.accessToken) return null;
+      const res = await fetch("https://login.yandex.ru/info?format=json", {
+        headers: { Authorization: `OAuth ${tokens.accessToken}` },
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        id?: string;
+        default_email?: string;
+        emails?: string[];
+        real_name?: string;
+        display_name?: string;
+        login?: string;
+        default_avatar_id?: string;
+        is_avatar_empty?: boolean;
+      };
+      if (!data.id) return null;
+      const email =
+        data.default_email ??
+        data.emails?.[0] ??
+        `${data.login || data.id}@yandex.ru`;
+      const name = data.display_name || data.real_name || data.login || email;
+      const image =
+        data.default_avatar_id && !data.is_avatar_empty
+          ? `https://avatars.yandex.net/get-yapic/${data.default_avatar_id}/islands-200`
+          : undefined;
+      return {
+        id: data.id,
+        email,
+        name,
+        image,
+        emailVerified: Boolean(data.default_email),
+      };
+    },
+  });
+}
+
+const grokOAuthPlugin =
+  oauthConfigs.length > 0 ? genericOAuth({ config: oauthConfigs }) : null;
 
 export const auth = betterAuth({
   baseURL,
@@ -183,26 +318,21 @@ export const auth = betterAuth({
   database,
 
   // CSRF / origin check for credentialed auth POSTs (email sign-up/sign-in, …).
-  // See `trustedOrigins` construction above — must cover live preview hosts AND
-  // local loopback variants, or clients get "Invalid origin".
+  // See `trustedOrigins` construction above — must cover Vercel, live preview
+  // hosts, and local loopback variants, or clients get "Invalid origin".
   trustedOrigins,
 
   // Encrypt broker-issued OAuth tokens at rest, and treat the broker's upstreams
-  // as trusted first-party identities. The broker owns identity and X emails are
-  // synthetic/unverified, so WITHOUT this a login can fail with
-  // `account_not_linked` (Better Auth refuses to attach an untrusted, unverified
-  // identity to an existing user). Google and X carry DISTINCT emails, so this
-  // never merges them into one user — they stay separate identities.
+  // as trusted first-party identities.
   account: {
     encryptOAuthTokens: true,
     accountLinking: {
       enabled: true,
       trustedProviders: [
         ...GROK_PROVIDERS.map((p) => p.providerId),
+        YANDEX_PROVIDER_ID,
         GATE_PROVIDER_ID,
       ],
-      // X's synthetic email is never "verified", so don't gate linking on the
-      // local user's email-verified state.
       requireLocalEmailVerified: false,
     },
   },

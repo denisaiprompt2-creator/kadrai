@@ -53,7 +53,41 @@ const CACHE_TTL_MS = 15 * 60 * 1000;
 const UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
-const DOC_IDS = ["27128499623469141", "10015901848480474"] as const;
+const DOC_IDS = ["27128499623469141", "10015901848480474", "8845758582119845"] as const;
+
+const IG_SHORTCODE_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+function shortcodeToMediaId(shortcode: string): string | null {
+  const clean = shortcode.trim();
+  if (!clean || clean.length > 20) return null;
+  let id = 0n;
+  for (const ch of clean) {
+    const idx = IG_SHORTCODE_ALPHABET.indexOf(ch);
+    if (idx < 0) return null;
+    id = id * 64n + BigInt(idx);
+  }
+  return id.toString();
+}
+
+function parseInstagramCookieEnv(): string | undefined {
+  if (typeof process === "undefined") return undefined;
+  const raw = process.env.INSTAGRAM_COOKIE?.trim();
+  if (!raw) return undefined;
+  if (raw.includes("\t") || raw.includes("# Netscape HTTP Cookie File")) {
+    const pairs: string[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const cols = trimmed.split("\t");
+      if (cols.length >= 7 && cols[5]) {
+        pairs.push(`${cols[5]}=${cols[6] ?? ""}`);
+      }
+    }
+    return pairs.length > 0 ? pairs.join("; ") : undefined;
+  }
+  return raw;
+}
 
 function isBrandImageUrl(url: string | null | undefined): boolean {
   if (!url) return true;
@@ -144,6 +178,7 @@ function browserHeaders(extra?: Record<string, string>): Record<string, string> 
 }
 
 async function getSession(): Promise<IgSession> {
+  const envCookie = parseInstagramCookieEnv();
   if (sessionPromise) {
     const current = await sessionPromise.catch(() => null);
     if (current && current.expires > Date.now()) return current;
@@ -157,6 +192,7 @@ async function getSession(): Promise<IgSession> {
           "sec-fetch-dest": "document",
           "sec-fetch-mode": "navigate",
           "sec-fetch-site": "none",
+          ...(envCookie ? { cookie: envCookie } : {}),
         }),
         redirect: "follow",
       }),
@@ -168,10 +204,13 @@ async function getSession(): Promise<IgSession> {
       typeof res.headers.getSetCookie === "function"
         ? res.headers.getSetCookie()
         : [res.headers.get("set-cookie") ?? ""];
-    const cookieHeader = cookies
+    const fetchedCookie = cookies
       .filter(Boolean)
       .map((c) => c.split(";")[0])
       .join("; ");
+    const cookieHeader = envCookie
+      ? [envCookie, fetchedCookie].filter(Boolean).join("; ")
+      : fetchedCookie;
     const csrf =
       cookieHeader.match(/csrftoken=([^;]+)/)?.[1] ??
       html.match(/"csrf_token":"([^"]+)"/)?.[1] ??
@@ -540,37 +579,126 @@ async function fetchStoryHtml(url: string): Promise<string | null> {
   }
 }
 
-async function fetchEmbed(shortcode: string): Promise<string | null> {
-  const urls = [
-    `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
-    `https://www.instagram.com/reel/${shortcode}/embed/captioned/`,
-    `https://www.instagram.com/p/${shortcode}/embed/`,
+async function fetchMediaInfoApi(
+  shortcode: string,
+  ref: InstagramRef,
+): Promise<NormalizedMedia | null> {
+  const envCookie = parseInstagramCookieEnv();
+  if (!envCookie) return null;
+  const mediaId = shortcodeToMediaId(shortcode);
+  if (!mediaId) return null;
+
+  try {
+    const csrf = envCookie.match(/csrftoken=([^;]+)/)?.[1] ?? "";
+    const res = await withTimeout(
+      fetch(`https://www.instagram.com/api/v1/media/${mediaId}/info/`, {
+        headers: {
+          "user-agent": UA,
+          accept: "*/*",
+          referer: `https://www.instagram.com/reel/${shortcode}/`,
+          "x-ig-app-id": "936619743392459",
+          "x-asbd-id": "129477",
+          ...(csrf ? { "x-csrftoken": csrf } : {}),
+          cookie: envCookie,
+        },
+        redirect: "follow",
+      }),
+      10_000,
+      "media info api timeout",
+    );
+    if (!res.ok) return null;
+    const text = await res.text();
+    if (!text.trim().startsWith("{")) return null;
+    const json = asRecord(JSON.parse(text) as unknown);
+    const items = json?.items;
+    if (!Array.isArray(items) || !items[0]) return null;
+    const first = asRecord(items[0]);
+    if (!first) return null;
+    return normalizeNode(first, ref);
+  } catch {
+    return null;
+  }
+}
+
+type EmbedFetchResult = {
+  html: string | null;
+  restricted: boolean;
+};
+
+async function fetchEmbed(shortcode: string): Promise<EmbedFetchResult> {
+  const attempts: Array<{ url: string; headers: Record<string, string> }> = [
+    {
+      url: `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
+      headers: browserHeaders({
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "none",
+      }),
+    },
+    {
+      url: `https://www.instagram.com/reel/${shortcode}/embed/captioned/`,
+      headers: browserHeaders({
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "none",
+      }),
+    },
+    {
+      url: `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
+      headers: {
+        "user-agent": "facebookexternalhit/1.1",
+        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      },
+    },
+    {
+      url: `https://www.instagram.com/p/${shortcode}/embed/`,
+      headers: browserHeaders({
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "none",
+      }),
+    },
   ];
-  for (const url of urls) {
+
+  let restricted = false;
+  let fallbackHtml: string | null = null;
+
+  for (const attempt of attempts) {
     try {
       const res = await withTimeout(
-        fetch(url, {
-          headers: browserHeaders({
-            "sec-fetch-dest": "document",
-            "sec-fetch-mode": "navigate",
-            "sec-fetch-site": "none",
-          }),
+        fetch(attempt.url, {
+          headers: attempt.headers,
           redirect: "follow",
         }),
-        12_000,
+        10_000,
         "embed timeout",
       );
       if (!res.ok) continue;
       const html = await res.text();
-      if (html.length > 2_000) return html;
+      if (html.length <= 2_000) continue;
+      if (html.includes("EmbedBroken") || /"contextJSON"\s*:\s*null/.test(html)) {
+        restricted = true;
+      }
+      if (/"contextJSON"\s*:\s*"/.test(html) || html.includes("shortcode_media")) {
+        return { html, restricted: false };
+      }
+      fallbackHtml ??= html;
     } catch {
       /* next */
     }
   }
-  return null;
+  return { html: fallbackHtml, restricted };
 }
 
-async function fetchGraphql(shortcode: string): Promise<NormalizedMedia | null> {
+type GraphqlFetchResult = {
+  media: NormalizedMedia | null;
+  rateLimited: boolean;
+  loginRequired: boolean;
+};
+
+async function fetchGraphql(shortcode: string): Promise<GraphqlFetchResult> {
+  let rateLimited = false;
+  let loginRequired = false;
   try {
     const session = await getSession();
     const variables = JSON.stringify({
@@ -617,6 +745,17 @@ async function fetchGraphql(shortcode: string): Promise<NormalizedMedia | null> 
           const text = await res.text();
           if (!text.trim().startsWith("{")) continue;
           const json = JSON.parse(text) as unknown;
+          const rec = asRecord(json);
+          if (rec?.require_login === true || res.status === 401) {
+            loginRequired = true;
+          }
+          if (
+            Array.isArray(rec?.errors) &&
+            rec.errors.some((e) => /rate limit/i.test(String(asRecord(e)?.message ?? "")))
+          ) {
+            rateLimited = true;
+            break;
+          }
           const nodes = collectNodes(json);
           let fallback: NormalizedMedia | null = null;
           for (const node of nodes) {
@@ -626,19 +765,23 @@ async function fetchGraphql(shortcode: string): Promise<NormalizedMedia | null> 
               url: canonicalInstagramUrl("p", shortcode),
             });
             if (!media) continue;
-            if (media.shortcode === shortcode) return media;
+            if (media.shortcode === shortcode) {
+              return { media, rateLimited: false, loginRequired: false };
+            }
             fallback ??= media;
           }
-          if (fallback) return fallback;
+          if (fallback) {
+            return { media: fallback, rateLimited: false, loginRequired: false };
+          }
         } catch {
           /* next combo */
         }
       }
     }
   } catch {
-    return null;
+    return { media: null, rateLimited, loginRequired };
   }
-  return null;
+  return { media: null, rateLimited, loginRequired };
 }
 
 function pickClosestUrl(list: unknown, target = 480): string | null {
@@ -858,22 +1001,33 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
   const shortcode = ref.shortcode;
 
   try {
-    const html = await fetchEmbed(shortcode);
-    let media = html ? extractFromHtml(html, ref) : null;
+    let media: NormalizedMedia | null = await fetchMediaInfoApi(shortcode, ref);
+    let embedRestricted = false;
+    let gqlRateLimited = false;
+    let gqlLoginRequired = false;
+
+    if (!media) {
+      const embed = await fetchEmbed(shortcode);
+      embedRestricted = embed.restricted;
+      media = embed.html ? extractFromHtml(embed.html, ref) : null;
+    }
+
     const needsVideo = media?.items.some((item) => item.isVideo && !item.videoUrl);
     const needsPoster = media?.items.some(
       (item) => item.isVideo && isBrandImageUrl(item.imageUrl),
     );
     if (!media || needsVideo || needsPoster || media.items.length === 0) {
       const gql = await fetchGraphql(shortcode);
-      if (gql) {
+      gqlRateLimited = gql.rateLimited;
+      gqlLoginRequired = gql.loginRequired;
+      if (gql.media) {
         media = {
-          ...gql,
-          kind: ref.kind === "stories" ? "stories" : gql.kind,
+          ...gql.media,
+          kind: ref.kind === "stories" ? "stories" : gql.media.kind,
           title:
-            ref.kind === "stories" && gql.title.startsWith("Публикация ")
-              ? gql.title.replace(/^Публикация /, "История ")
-              : gql.title,
+            ref.kind === "stories" && gql.media.title.startsWith("Публикация ")
+              ? gql.media.title.replace(/^Публикация /, "История ")
+              : gql.media.title,
         };
       }
     }
@@ -884,6 +1038,20 @@ export async function inspect(rawUrl: string): Promise<InspectResult> {
       }
     }
     if (!media) {
+      if (embedRestricted || gqlLoginRequired) {
+        return {
+          ok: false,
+          error:
+            "Instagram скрыл этот профиль или ролик для гостей (возрастное ограничение 18+, вход по аккаунту или отключено встраивание). Чтобы скачивать такие публикации, добавьте INSTAGRAM_COOKIE в настройки сервера.",
+        };
+      }
+      if (gqlRateLimited) {
+        return {
+          ok: false,
+          error:
+            "Instagram временно ограничил анонимные запросы с IP сервера. Попробуйте позже или добавьте INSTAGRAM_COOKIE в настройки сервера.",
+        };
+      }
       return {
         ok: false,
         error:

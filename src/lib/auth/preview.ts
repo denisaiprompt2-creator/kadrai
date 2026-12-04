@@ -31,8 +31,10 @@ export const GROK_ISSUER_DEFAULT = "https://auth.grok.me";
  */
 export const PREVIEW_ALLOWED_HOSTS = [
   "*.grok-sandbox.com",
+  "*.vercel.app",
   "*.run.app",
   "*.*.run.app",
+  "*.us-east1.run.app",
   "*.us-west2.run.app",
   "*.a.run.app",
 ] as const;

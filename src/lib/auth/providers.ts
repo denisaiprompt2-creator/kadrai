@@ -28,5 +28,7 @@ export type GrokProvider = {
 export const GROK_PROVIDERS: readonly GrokProvider[] = [
   { providerId: "grok-google", idp: "google", label: "Google" },
   { providerId: "grok-x", idp: "twitter", label: "X" },
-  { providerId: "grok-yandex", idp: "yandex", label: "Яндекс" },
 ];
+
+/** Direct Yandex ID OAuth provider ID (callback: /api/auth/oauth2/callback/yandex). */
+export const YANDEX_PROVIDER_ID = "yandex";
